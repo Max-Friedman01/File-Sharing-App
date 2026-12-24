@@ -6,7 +6,8 @@ import pytest
 import db
 import security
 import storage
-from models import File, FileTooLargeError, NoMatchingFileError
+from models import FileRecord, FileTooLargeError, NoMatchingFileError
+from ratelimit import RateLimiter
 
 
 def test_full_file_lifecycle(tmp_path):
@@ -20,7 +21,7 @@ def test_full_file_lifecycle(tmp_path):
 
     size = storage.save_file(io.BytesIO(b"hello world"), stored_name, uploads)
 
-    record = File(
+    record = FileRecord(
         stored_name=stored_name,
         original_name="hello.txt",
         share_token=share_token,
@@ -62,3 +63,11 @@ def test_too_large_file_leaves_nothing_behind(tmp_path):
     with pytest.raises(FileTooLargeError):
         storage.save_file(io.BytesIO(b"x" * 100), "big", uploads, max_size=10)
     assert not storage.get_path("big", uploads).exists()
+
+def test_rate_limiter_blocks_then_recovers():
+    limiter = RateLimiter(limit=2, window=60)
+    assert limiter.allow("1.2.3.4", now=0)
+    assert limiter.allow("1.2.3.4", now=1)
+    assert not limiter.allow("1.2.3.4", now=2)
+    assert limiter.allow("5.6.7.8", now=2)
+    assert limiter.allow("1.2.3.4", now=61)

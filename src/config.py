@@ -1,10 +1,13 @@
 from pathlib import Path
+import os
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "files.db"
+DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 
-FILES_PATH = Path(__file__).resolve().parent.parent / "data" / "uploads"
+DB_PATH = DATA_DIR / "files.db"
 
-MAX_FILE_SIZE = 10 * 1024 * 1024
+FILES_PATH = DATA_DIR / "uploads"
+
+MAX_FILE_SIZE = int(os.environ.get("MAX_FILE_SIZE", str(10 * 1024 * 1024)))
 
 EXPIRY_OPTIONS = {
     60: "1 minute",
@@ -15,4 +18,8 @@ EXPIRY_OPTIONS = {
     60 * 60 * 24 * 7: "7 days"
 }
 
-CLEANUP_INTERVAL_SECONDS = 300
+CLEANUP_INTERVAL_SECONDS = int(os.environ.get("CLEANUP_INTERVAL_SECONDS", "300"))
+
+UPLOAD_RATE_LIMIT = int(os.environ.get("UPLOAD_RATE_LIMIT", "10"))
+
+UPLOAD_RATE_WINDOW_SECONDS = int(os.environ.get("UPLOAD_RATE_WINDOW_SECONDS", "3600"))

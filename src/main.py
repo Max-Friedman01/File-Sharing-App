@@ -20,6 +20,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     task = asyncio.create_task(cleanup_loop())
     yield
     task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
 
 app = FastAPI(lifespan=lifespan)
 
@@ -44,9 +48,3 @@ async def cleanup_loop() -> None:
         except Exception:
             logger.exception("Cleanup failed")
         await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
-
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    task = asyncio.create_task(cleanup_loop())
-    yield
-    task.cancel()

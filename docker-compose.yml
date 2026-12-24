@@ -1,0 +1,26 @@
+services:
+  app:
+    image: ${APP_IMAGE:-file-share-app:latest}
+    build: .
+    restart: unless-stopped
+    volumes:
+      - app-data:/data
+    # No "ports": the app is only reachable through Caddy.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - app
+
+volumes:
+  app-data:
+  caddy-data:

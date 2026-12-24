@@ -9,7 +9,8 @@ from pathlib import Path
 import config
 import storage
 import security
-from models import FileTooLargeError, FileRecord, NoMatchingFileError
+from models import FileTooLargeError, FileRecord
+from ratelimit import RateLimiter
 from datetime import UTC, datetime
 import time
 import logging
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
+
+upload_limiter = RateLimiter(config.UPLOAD_RATE_LIMIT, config.UPLOAD_RATE_WINDOW_SECONDS)
 
 def get_conn() -> Iterator[sqlite3.Connection]:
     conn = db.connect()
@@ -44,6 +47,9 @@ def upload_file(
         max_downloads: Annotated[int | None, Form()] = None,
         password: Annotated[str | None, Form()] = None
     ):
+    client_ip = request.client.host if request.client else "unknown"
+    if not upload_limiter.allow(client_ip):
+        return render_upload_error(request, 429, "Too many uploads. Try again later.")
     if expiry not in config.EXPIRY_OPTIONS:
         return render_upload_error(request, 400, "Choose an expiry time from the list.")
     if max_downloads is not None and max_downloads < 1:
@@ -54,7 +60,7 @@ def upload_file(
     stored_name = security.generate_stored_name()
     try:
         size = storage.save_file(file.file, stored_name)
-    except FileTooLargeError as e:
+    except FileTooLargeError:
         return render_upload_error(request, 413, "File too large")
     share_token = security.generate_share_code()
     manager_token = security.generate_manager_token()
@@ -224,7 +230,10 @@ def manage_page(request: Request, conn: Conn, manager_token: str):
 @router.post("/manage/{manager_token}/delete")
 def delete_upload(request: Request, conn: Conn, manager_token: str):
     stored_name = db.delete_file_record(conn, manager_token)
-    storage.delete_file(stored_name)
+    try:
+        storage.delete_file(stored_name)
+    except OSError as e:
+        logger.warning("Could not delete %s: %s", stored_name, e)
     return return_message_error(
         request,
         200,

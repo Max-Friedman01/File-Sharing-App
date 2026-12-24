@@ -1,0 +1,7 @@
+{$DOMAIN} {
+	# Reject requests well over the 10 MB upload limit before they reach the app
+	request_body {
+		max_size 11MB
+	}
+	reverse_proxy app:8000
+}

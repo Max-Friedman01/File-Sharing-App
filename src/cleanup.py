@@ -1,6 +1,5 @@
 from storage import delete_file
 from db import connect, delete_expired_records
-from datetime import datetime, UTC
 import logging
 from sqlite3 import Connection
 from pathlib import Path
@@ -15,8 +14,9 @@ def cleanup_pass(conn: Connection, now: int, folder: Path = config.FILES_PATH) -
     for stored_name in to_delete:
         try:
             exists = delete_file(stored_name, folder)
-            num_deleted += 1
-            if not exists:
+            if exists:
+                num_deleted += 1
+            else:
                 logger.warning("No such file as %s", stored_name)
         except OSError as e:
             logger.warning("Could not process %s: %s", stored_name, e)

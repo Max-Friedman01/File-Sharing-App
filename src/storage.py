@@ -13,7 +13,7 @@ def save_file(source: BinaryIO,
     destination.mkdir(parents=True, exist_ok=True)
     path = get_path(stored_name, destination)
     try:
-        with open(destination / stored_name, "xb") as f:
+        with open(path, "xb") as f:
             num_bytes = 0
             while chunk := source.read(CHUNK_SIZE):
                 num_bytes += len(chunk)
