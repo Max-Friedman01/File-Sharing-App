@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  File share app. CloudFront (HTTPS) -> one EC2 instance running the Docker image from ECR.
+  Files are stored in S3, records in DynamoDB, so the instance holds no data and can be replaced.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CloudFrontPrefixList:
+    Type: String
+    Description: >
+      ID of the com.amazonaws.global.cloudfront.origin-facing managed prefix list in this region.
+      deploy.sh looks it up.
+  MaxFileSize:
+    Type: Number
+    Default: 10485760
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${AWS::StackName}"
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "Keep the last 10 images",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10},
+            "action": {"type": "expire"}}]}
+
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          # The app deletes files when they expire (max 7 days); this catches any it missed.
+          - Id: expire-leftovers
+            Status: Enabled
+            ExpirationInDays: 8
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  FilesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: share_token
+          AttributeType: S
+        - AttributeName: manager_token_hash
+          AttributeType: S
+      KeySchema:
+        - AttributeName: share_token
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: manager_token_hash-index
+          KeySchema:
+            - AttributeName: manager_token_hash
+              KeyType: HASH
+          Projection:
+            ProjectionType: KEYS_ONLY
+      TimeToLiveSpecification:
+        AttributeName: expire_at
+        Enabled: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${AWS::StackName}/app"
+      RetentionInDays: 14
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Lets deploy.sh run commands on the instance without SSH
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "${FilesBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket  # makes missing objects return 404 instead of 403
+                Resource: !GetAtt FilesBucket.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt FilesTable.Arn
+                  - !Sub "${FilesTable.Arn}/index/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP from CloudFront only. No SSH; use SSM Session Manager.
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixList
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds: [!GetAtt SecurityGroup.GroupId]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2  # so the container can reach instance credentials
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -euxo pipefail
+              dnf install -y docker
+              systemctl enable --now docker
+              mkdir -p /opt/app
+              cat > /opt/app/run.sh <<'EOF'
+              #!/bin/bash
+              # Pull the latest image and (re)start the app. deploy.sh runs this through SSM.
+              set -euo pipefail
+              aws ecr get-login-password --region ${AWS::Region} \
+                | docker login --username AWS --password-stdin ${Registry}
+              docker pull ${Repository.RepositoryUri}:latest
+              docker rm -f app 2>/dev/null || true
+              docker run -d --name app --restart always -p 80:8000 \
+                -e AWS_DEFAULT_REGION=${AWS::Region} \
+                -e S3_BUCKET=${FilesBucket} \
+                -e DYNAMODB_TABLE=${FilesTable} \
+                -e BEHIND_CLOUDFRONT=1 \
+                -e MAX_FILE_SIZE=${MaxFileSize} \
+                --log-driver awslogs \
+                --log-opt awslogs-region=${AWS::Region} \
+                --log-opt awslogs-group=${LogGroup} \
+                ${Repository.RepositoryUri}:latest
+              docker image prune -f
+              EOF
+              chmod +x /opt/app/run.sh
+              # On first boot the image may not be pushed yet: keep trying for up to 30 minutes.
+              for i in $(seq 60); do /opt/app/run.sh && break; sleep 30; done
+            - Registry: !Select [0, !Split ["/", !GetAtt Repository.RepositoryUri]]
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Ref AWS::StackName
+
+  # Fixed address, so CloudFront's origin name stays valid across stop/start
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      InstanceId: !Ref Instance
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Ref AWS::StackName
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        Origins:
+          - Id: app
+            DomainName: !Sub
+              - "ec2-${Dashed}.${AWS::Region}.compute.amazonaws.com"
+              - Dashed: !Join ["-", !Split [".", !Ref ElasticIp]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              HTTPPort: 80
+        DefaultCacheBehavior:
+          TargetOriginId: app
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed policies: CachingDisabled, AllViewerAndCloudFrontHeaders-2022-06
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 33f36d7e-f396-46d9-90e0-52428a34d9dc
+
+Outputs:
+  Url:
+    Value: !Sub "https://${Distribution.DomainName}"
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  InstanceId:
+    Value: !Ref Instance
+  Bucket:
+    Value: !Ref FilesBucket
+  Table:
+    Value: !Ref FilesTable
+  LogGroup:
+    Value: !Ref LogGroup

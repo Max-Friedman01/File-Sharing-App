@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends, Request, File, Form, UploadFile
 from fastapi.templating import Jinja2Templates
-from fastapi.responses import FileResponse
-import sqlite3
-from collections.abc import Iterator
+from fastapi.responses import StreamingResponse
+from functools import cache
+from urllib.parse import quote
 from typing import Annotated, Any
 import db
 from pathlib import Path
@@ -23,14 +23,16 @@ templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 upload_limiter = RateLimiter(config.UPLOAD_RATE_LIMIT, config.UPLOAD_RATE_WINDOW_SECONDS)
 
-def get_conn() -> Iterator[sqlite3.Connection]:
-    conn = db.connect()
-    try:
-        yield conn
-    finally:
-        conn.close()
+@cache
+def get_records() -> db.RecordStore:
+    return db.default_store()
 
-Conn = Annotated[sqlite3.Connection, Depends(get_conn)]
+@cache
+def get_files() -> storage.FileStore:
+    return storage.default_store()
+
+Records = Annotated[db.RecordStore, Depends(get_records)]
+Files = Annotated[storage.FileStore, Depends(get_files)]
 
 @router.get("/")
 def upload_page(request: Request):
@@ -41,7 +43,8 @@ def upload_page(request: Request):
 @router.post("/upload")
 def upload_file(
         request: Request,
-        conn: Conn,
+        records: Records,
+        files: Files,
         file: Annotated[UploadFile, File()],
         expiry: Annotated[int, Form()],
         max_downloads: Annotated[int | None, Form()] = None,
@@ -59,7 +62,7 @@ def upload_file(
         original_name = "File"
     stored_name = security.generate_stored_name()
     try:
-        size = storage.save_file(file.file, stored_name)
+        size = files.save(file.file, stored_name)
     except FileTooLargeError:
         return render_upload_error(request, 413, "File too large")
     share_token = security.generate_share_code()
@@ -78,7 +81,7 @@ def upload_file(
         size_bytes = size,
         max_downloads = max_downloads,
         )
-    db.save_file_record(conn, record)
+    records.save(record)
     share_url = str(request.url_for("download_page", share_token=share_token))
     manage_url = str(request.url_for("manage_page", manager_token=manager_token))
     expire_text = time_readable(expire_at)
@@ -134,8 +137,8 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 @router.get("/d/{share_token}")
-def download_page(request: Request, conn: Conn, share_token: str):
-    record = db.get_by_share_token(conn, share_token)
+def download_page(request: Request, records: Records, share_token: str):
+    record = records.get_by_share_token(share_token)
     if record.max_downloads is not None:
         if record.max_downloads - record.num_downloads <= 0:
             return return_message_error(
@@ -165,11 +168,12 @@ def download_context(record: FileRecord) -> dict[str, Any]:
 @router.post("/d/{share_token}")
 def download_file(
     request: Request,
-    conn: Conn,
+    records: Records,
+    files: Files,
     share_token: str,
     password: Annotated[str | None, Form()] = None
     ):
-    record = db.get_by_share_token(conn, share_token)
+    record = records.get_by_share_token(share_token)
     if record.max_downloads is not None:
         if record.max_downloads - record.num_downloads <= 0:
             return return_message_error(
@@ -196,21 +200,36 @@ def download_file(
                 },
                 status_code=403,
             )
-    file_path = storage.get_path(record.stored_name)
-    if not file_path.exists():
-        logger.error("File missing on disk: %s", record.stored_name)
+    try:
+        content = files.open(record.stored_name)
+    except FileNotFoundError:
+        logger.error("File missing from storage: %s", record.stored_name)
         return return_message_error(
             request,
             500,
             "File not available right now",
             "Try later, or ask the person who sent you this link to upload the file again"
         )
-    db.increment_downloads(conn, share_token)
-    return FileResponse(file_path, filename=record.original_name)
+    records.increment_downloads(share_token)
+    return StreamingResponse(
+        content,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": content_disposition(record.original_name),
+            "Content-Length": str(record.size_bytes),
+        },
+    )
+
+def content_disposition(filename: str) -> str:
+    # Same format Starlette's FileResponse uses: plain for ASCII names, RFC 5987 otherwise.
+    quoted = quote(filename)
+    if quoted != filename:
+        return f"attachment; filename*=utf-8''{quoted}"
+    return f'attachment; filename="{filename}"'
 
 @router.get("/manage/{manager_token}")
-def manage_page(request: Request, conn: Conn, manager_token: str):
-    record = db.get_by_manager_token(conn, manager_token)
+def manage_page(request: Request, records: Records, manager_token: str):
+    record = records.get_by_manager_token(manager_token)
     return templates.TemplateResponse(
         request,
         "manage.html",
@@ -228,11 +247,11 @@ def manage_page(request: Request, conn: Conn, manager_token: str):
     )
 
 @router.post("/manage/{manager_token}/delete")
-def delete_upload(request: Request, conn: Conn, manager_token: str):
-    stored_name = db.delete_file_record(conn, manager_token)
+def delete_upload(request: Request, records: Records, files: Files, manager_token: str):
+    stored_name = records.delete_by_manager_token(manager_token)
     try:
-        storage.delete_file(stored_name)
-    except OSError as e:
+        files.delete(stored_name)
+    except Exception as e:
         logger.warning("Could not delete %s: %s", stored_name, e)
     return return_message_error(
         request,

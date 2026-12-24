@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from cleanup import run_cleanup
 import config
+from proxy import CloudFrontHeadersMiddleware
 
 templates = routes.templates
 
@@ -29,6 +30,9 @@ app = FastAPI(lifespan=lifespan)
 
 app.include_router(routes.router)
 
+if config.BEHIND_CLOUDFRONT:
+    app.add_middleware(CloudFrontHeadersMiddleware)
+
 @app.exception_handler(NoMatchingFileError)
 async def link_not_found(request: Request, exc: NoMatchingFileError):
     return templates.TemplateResponse(
@@ -44,7 +48,7 @@ async def link_not_found(request: Request, exc: NoMatchingFileError):
 async def cleanup_loop() -> None:
     while True:
         try:
-            await asyncio.to_thread(run_cleanup)
+            await asyncio.to_thread(run_cleanup, routes.get_records(), routes.get_files())
         except Exception:
             logger.exception("Cleanup failed")
         await asyncio.sleep(config.CLEANUP_INTERVAL_SECONDS)
