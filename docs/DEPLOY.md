@@ -1,11 +1,24 @@
 # Deploying to AWS
 
-How it fits together: GitHub Actions tests the code, builds a Docker image and pushes it to
-GitHub Container Registry (GHCR). On pushes to `main` it then connects to an EC2 server over SSH
-and restarts the containers with the new image. On the server, Caddy sits in front of the app:
-it gets HTTPS certificates automatically and caps upload size.
+How it fits together:
+
+```
+browser --HTTPS--> CloudFront --HTTP--> EC2 (t3.micro, Docker) --> S3 (file contents)
+                                                                --> DynamoDB (file records)
+```
+
+- **CloudFront** gives the app an HTTPS address (`https://xxxx.cloudfront.net`) without a domain.
+- **EC2** runs the Docker image from **ECR**. Its security group only accepts traffic from
+  CloudFront, and it has no SSH port: commands go through AWS Systems Manager (SSM).
+- **S3** holds uploaded files and **DynamoDB** holds records, so the instance keeps no data and
+  can be replaced at any time. A DynamoDB TTL and an S3 lifecycle rule (8 days) clean up anything
+  the app's own cleanup loop misses.
+
+Everything is defined in [`deploy/cloudformation.yml`](../deploy/cloudformation.yml).
 
 ## Run it locally with Docker
+
+Without `S3_BUCKET`/`DYNAMODB_TABLE` the app uses a local folder and SQLite, so this needs no AWS:
 
 ```bash
 docker compose up --build
@@ -14,52 +27,34 @@ docker compose up --build
 Open https://localhost (Caddy uses a self-signed certificate locally, so the browser will warn).
 Data lives in the `app-data` Docker volume; `docker compose down -v` deletes it.
 
-## 1. AWS account
+## Deploy
 
-1. Create an AWS account and sign in as the root user.
-2. Turn on MFA for root: account menu → Security credentials → Assign MFA device.
-3. Create a budget alert: Billing → Budgets → Create budget → "Zero spend budget" or a monthly
-   cost budget (for example $5) with your email.
-4. Create an IAM user for daily use (with MFA) and stop using root.
+Needs the AWS CLI (v2.32+) and Docker running.
 
-## 2. EC2 server
+```bash
+aws configure set region eu-west-2
+aws login                 # sign in through the browser
+./deploy/deploy.sh        # optional argument: stack name, default file-share-app
+```
 
-1. EC2 → Launch instance: Ubuntu 24.04, `t3.micro` or `t2.micro` (free-tier eligible), 20 GB disk.
-2. Create a key pair (ed25519) and download the `.pem` file.
-3. Security group, inbound rules:
-   - HTTP, port 80, from anywhere (needed for HTTPS certificates)
-   - HTTPS, port 443, from anywhere
-   - SSH, port 22, from **My IP** only
-4. Allocate an Elastic IP and associate it with the instance, so the address doesn't change.
-5. SSH in and install Docker:
+The script creates or updates the CloudFormation stack, builds and pushes the image to ECR, restarts
+the container through SSM, and prints the URL. The first run takes about 10 minutes, mostly
+CloudFront. Run it again to deploy new code.
 
-   ```bash
-   ssh -i key.pem ubuntu@<elastic-ip>
-   curl -fsSL https://get.docker.com | sudo sh
-   sudo usermod -aG docker ubuntu   # then log out and back in
-   mkdir ~/app
-   ```
+Useful commands:
 
-## 3. Domain and HTTPS
+```bash
+# App logs
+aws logs tail /file-share-app/app --follow
+# Shell on the instance (needs the Session Manager plugin for the AWS CLI)
+aws ssm start-session --target <InstanceId from the stack outputs>
+# Delete everything except the bucket and table, which are kept so data isn't lost by accident
+aws cloudformation delete-stack --stack-name file-share-app
+```
 
-1. Buy a domain (Route 53, Cloudflare, Namecheap, ...).
-2. Add an `A` record pointing the domain (or a subdomain) at the Elastic IP.
-3. Caddy requests the certificate the first time it starts with `DOMAIN` set. Nothing else to do.
-
-## 4. GitHub setup
-
-1. After the first push to `main`, make the image public so the server can pull it:
-   GitHub profile → Packages → file-sharing-app → Package settings → Change visibility → Public.
-2. Repo → Settings → Environments → New environment `production`, then add:
-   - Secrets: `EC2_HOST` (the Elastic IP), `EC2_USER` (`ubuntu`), `EC2_SSH_KEY` (contents of the `.pem`)
-   - Variables: `DOMAIN` (for example `files.example.com`)
-3. Repo → Settings → Variables → add repository variable `DEPLOY_ENABLED` = `true`.
-
-The deploy job is skipped until `DEPLOY_ENABLED` is set.
-
-**SSH from GitHub:** GitHub's runners use changing IP addresses, so with SSH limited to your IP the
-deploy job can't connect. Options: open port 22 to everyone but allow key login only (Ubuntu's
-default), or use AWS Systems Manager instead of SSH.
+Cost: roughly $12-13 a month (t3.micro, its public IPv4 address, an 8 GB disk) plus a few cents for
+S3, DynamoDB and CloudFront at low traffic. Free-tier credits may cover it. Set a budget alert in
+Billing → Budgets.
 
 ## Settings
 
@@ -68,6 +63,9 @@ Environment variables read by `src/config.py`:
 | Variable | Default |
 | --- | --- |
 | `DATA_DIR` | `data/` locally, `/data` in Docker |
+| `S3_BUCKET` | unset: files go in `DATA_DIR/uploads` |
+| `DYNAMODB_TABLE` | unset: records go in SQLite at `DATA_DIR/files.db` |
+| `BEHIND_CLOUDFRONT` | unset; `1` takes client IP and https from CloudFront's headers |
 | `MAX_FILE_SIZE` | 10485760 (10 MB) |
 | `CLEANUP_INTERVAL_SECONDS` | 300 |
 | `UPLOAD_RATE_LIMIT` | 10 uploads per IP |

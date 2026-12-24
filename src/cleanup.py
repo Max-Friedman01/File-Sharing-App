@@ -1,32 +1,24 @@
-from storage import delete_file
-from db import connect, delete_expired_records
 import logging
-from sqlite3 import Connection
-from pathlib import Path
-import config
 import time
+
+from db import RecordStore
+from storage import FileStore
 
 logger = logging.getLogger(__name__)
 
-def cleanup_pass(conn: Connection, now: int, folder: Path = config.FILES_PATH) -> int:
-    to_delete = delete_expired_records(conn, now)
+def cleanup_pass(records: RecordStore, files: FileStore, now: int) -> int:
     num_deleted = 0
-    for stored_name in to_delete:
+    for stored_name in records.delete_expired(now):
         try:
-            exists = delete_file(stored_name, folder)
-            if exists:
+            if files.delete(stored_name):
                 num_deleted += 1
             else:
                 logger.warning("No such file as %s", stored_name)
-        except OSError as e:
+        except Exception as e:
             logger.warning("Could not process %s: %s", stored_name, e)
     return num_deleted
 
-def run_cleanup():
-    conn = connect()
-    try:
-        deleted = cleanup_pass(conn, int(time.time()))
-    finally:
-        conn.close()
+def run_cleanup(records: RecordStore, files: FileStore) -> None:
+    deleted = cleanup_pass(records, files, int(time.time()))
     if deleted:
         logger.info("Cleanup removed %d expired file(s)", deleted)

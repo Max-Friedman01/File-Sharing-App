@@ -3,3 +3,5 @@ pytest==9.2.0
 httpx==0.29.0
 ruff==0.17.8
 mypy==2.5.0
+moto[s3,dynamodb]==5.2.7
+boto3-stubs[s3,dynamodb]==1.45.8
